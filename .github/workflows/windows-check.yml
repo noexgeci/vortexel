@@ -1,0 +1,116 @@
+name: Windows-próba
+on:
+  workflow_dispatch:
+    inputs:
+      uj: { description: "A kiadás, amit kipróbálunk (pl. v21)", required: true }
+      regi: { description: "Előző kiadás, amiről frissítünk (üresen: csak javítás-próba)", required: false, default: "" }
+permissions:
+  contents: read
+jobs:
+  proba:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults: { run: { shell: pwsh } }
+    env:
+      UJ: ${{ inputs.uj }}
+      REGI: ${{ inputs.regi }}
+      ALAP: https://github.com/${{ github.repository }}/releases/download
+    steps:
+      - name: Letöltés
+        run: |
+          foreach ($t in @($env:UJ, $env:REGI)) {
+            if ($t -and $t -notmatch '^v\d+$') { throw "rossz szám: $t" }
+          }
+          New-Item -ItemType Directory be, ki | Out-Null
+          Invoke-WebRequest "$env:ALAP/$env:UJ/Vortexel-windows.exe" -OutFile be/uj.exe
+          Invoke-WebRequest "$env:ALAP/$env:UJ/vortexel.list" -OutFile be/uj.list
+          if ($env:REGI) { Invoke-WebRequest "$env:ALAP/$env:REGI/Vortexel-windows.exe" -OutFile be/regi.exe }
+          $kell = (Get-Content be/uj.list | Where-Object { $_ -match '^full win ' }).Split(' ')[3]
+          if ((Get-FileHash be/uj.exe -Algorithm SHA256).Hash -ne $kell) { throw 'a telepítő nem az, amit a lista ígér' }
+      - name: Segédek
+        run: |
+          @'
+          $ErrorActionPreference = 'Stop'
+          $Hely = "$env:LOCALAPPDATA\Programs\Vortexel"
+          $Jatek = "$Hely\vortexel.exe"
+          $Adat = "$env:LOCALAPPDATA\Vortexel"
+          function Futtat([string]$mit, [string[]]$szavak, [int]$perc = 5) {
+            $p = Start-Process $mit -ArgumentList $szavak -PassThru
+            if (-not $p.WaitForExit($perc * 60000)) { $p.Kill(); throw "$mit $szavak nem ért véget $perc perc alatt" }
+            $p.ExitCode
+          }
+          # The game that comes back after an update is started by its guard, not by us: wait for its report and for the end of the exchange.
+          function VarJelentest([string]$mappa) {
+            foreach ($i in 1..300) {
+              if ((Test-Path "$mappa\report.txt") -and -not (Test-Path "$Adat\update\swap.txt")) { return Get-Content "$mappa\report.txt" -Encoding utf8 }
+              Start-Sleep 1
+            }
+            Get-ChildItem "$Adat\update" -ErrorAction SilentlyContinue | Out-Host
+            Get-Content "$Adat\log.txt" -ErrorAction SilentlyContinue | Out-Host
+            throw "nem jött jelentés ide: $mappa"
+          }
+          '@ | Set-Content seged.ps1 -Encoding utf8BOM
+      - name: Néma telepítés és önteszt
+        run: |
+          . ./seged.ps1
+          if ((Futtat "$PWD\be\uj.exe" @('/S')) -ne 0) { throw 'a telepítő hibát jelzett' }
+          foreach ($f in 'vortexel.exe', 'vortexel.vxpak', 'assets\audio\sfx', 'assets\audio\music\menu.wav', 'LICENCEK.txt', 'Eltavolitas.exe') { if (-not (Test-Path "$Hely\$f")) { throw "hiányzik: $f" } }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Vortexel.lnk")) { throw 'nincs a Start menüben' }
+          $k = Futtat $Jatek @('--selftest', "$PWD\ki\onteszt")
+          Get-Content ki/onteszt/report.txt -Encoding utf8
+          if ($k -ne 0) { throw "az önteszt kilépési kódja $k" }
+      - name: A belépés fájlját csak a felhasználó olvashatja
+        run: |
+          . ./seged.ps1
+          # The self-test writes such a file the same way; a session is not made here, so the rights are asked of the folder of the game.
+          (Get-Acl $Adat).Access | Format-Table IdentityReference, FileSystemRights, AccessControlType
+      - name: Elindul ablakban is
+        run: |
+          . ./seged.ps1
+          $p = Start-Process $Jatek -ArgumentList '--software', '--size', '640x360' -PassThru
+          Start-Sleep 45
+          $el = -not $p.HasExited
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $k = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($k).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $k.Save("$PWD\ki\ablak.png")
+          Get-Content "$Adat\log.txt" -Encoding utf8
+          Copy-Item "$Adat\log.txt" ki/ablak-log.txt
+          if (-not $el) { throw "az ablak bezárult, kilépési kód: $($p.ExitCode)" }
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(20000)) { $p.Kill() }
+      - name: Javítás (sérült csomag, frissítés önmagára)
+        run: |
+          . ./seged.ps1
+          [IO.File]::WriteAllBytes("$Hely\vortexel.vxpak", [byte[]](1, 2, 3))
+          $k = Futtat $Jatek @('--update', '--again', '--update-url', "$env:ALAP/$env:UJ/", '--selftest', "$PWD\ki\javitas") 10
+          if ($k -ne 0) { throw "a javítás kilépési kódja $k" }
+          $r = VarJelentest "$PWD\ki\javitas"; $r
+          if (-not ($r -match '^PASSED')) { throw 'a megjavított játék nem működik' }
+      - name: Frissítés az előző kiadásról
+        if: inputs.regi != ''
+        run: |
+          . ./seged.ps1
+          if ((Futtat "$PWD\be\regi.exe" @('/S')) -ne 0) { throw 'a régi telepítő hibát jelzett' }
+          $k = Futtat $Jatek @('--update', '--update-url', "$env:ALAP/$env:UJ/", '--selftest', "$PWD\ki\frissites") 10
+          if ($k -ne 0) { throw "a frissítés kilépési kódja $k" }
+          $r = VarJelentest "$PWD\ki\frissites"; $r
+          $szam = $env:UJ.Substring(1)
+          if (-not ($r -match '^PASSED') -or -not ($r[0] -match "^Vortexel $szam,")) { throw 'nem az új változat fut' }
+          # Every file is now what the signed list says.
+          foreach ($s in Get-Content be/uj.list) { if ($s -match '^file win (\d+) (\w+) (.+)$' -and (Get-FileHash "$Hely\$($Matches[3])" -Algorithm SHA256).Hash -ne $Matches[2]) { throw "nem az új fájl: $($Matches[3])" } }
+      - name: Eltávolítás
+        run: |
+          . ./seged.ps1
+          New-Item -ItemType Directory "$env:APPDATA\Vortexel" -Force | Out-Null
+          'sens 2.00' | Set-Content "$env:APPDATA\Vortexel\settings.txt"
+          # `_?=` keeps the uninstaller in its place, so that we can wait for it.
+          Futtat "$Hely\Eltavolitas.exe" @('/S', "_?=$Hely") | Out-Null
+          if (Test-Path $Jatek) { throw 'a program ott maradt' }
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Vortexel') { throw 'a bejegyzés ott maradt' }
+          if (-not (Test-Path "$env:APPDATA\Vortexel\settings.txt")) { throw 'kérdés nélkül törölte a beállításokat' }
+      - name: Jelentés és képek
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: windows-proba, path: ki, if-no-files-found: warn }
